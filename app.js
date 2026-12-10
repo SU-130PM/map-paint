@@ -260,6 +260,172 @@
     return hitCtx.isPointInPath(path2DFor(feature), x, y);
   }
 
+  function projectedPolygons(feature) {
+    if (feature._projectedPolys) return feature._projectedPolys;
+    const geometry = feature._raw?.geometry;
+    if (!geometry || !geometry.coordinates) {
+      feature._projectedPolys = [];
+      return feature._projectedPolys;
+    }
+    const rawPolys = geometry.type === 'Polygon'
+      ? [geometry.coordinates]
+      : geometry.type === 'MultiPolygon'
+        ? geometry.coordinates
+        : [];
+    feature._projectedPolys = rawPolys
+      .map((rings) => rings
+        .map((ring) => ring.map(([lon, lat]) => project(lon, lat)))
+        .filter((ring) => ring.length >= 3))
+      .filter((rings) => rings.length > 0);
+    return feature._projectedPolys;
+  }
+
+  function ringArea(ring) {
+    let area = 0;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+      area += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+    }
+    return area / 2;
+  }
+
+  function pointInRings(x, y, rings) {
+    let inside = false;
+    for (const ring of rings) {
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+        const xi = ring[i][0];
+        const yi = ring[i][1];
+        const xj = ring[j][0];
+        const yj = ring[j][1];
+        if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) {
+          inside = !inside;
+        }
+      }
+    }
+    return inside;
+  }
+
+  function spansAtY(rings, y) {
+    const xs = [];
+    for (const ring of rings) {
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+        const yi = ring[i][1];
+        const yj = ring[j][1];
+        if ((yi > y) !== (yj > y)) {
+          const xi = ring[i][0];
+          const xj = ring[j][0];
+          xs.push(xi + ((y - yi) * (xj - xi)) / (yj - yi));
+        }
+      }
+    }
+    xs.sort((a, b) => a - b);
+    const spans = [];
+    for (let i = 0; i + 1 < xs.length; i += 2) {
+      if (xs[i + 1] - xs[i] > 0.0001) spans.push([xs[i], xs[i + 1]]);
+    }
+    return spans;
+  }
+
+  function spansAtX(rings, x) {
+    const ys = [];
+    for (const ring of rings) {
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+        const xi = ring[i][0];
+        const xj = ring[j][0];
+        if ((xi > x) !== (xj > x)) {
+          const yi = ring[i][1];
+          const yj = ring[j][1];
+          ys.push(yi + ((x - xi) * (yj - yi)) / (xj - xi));
+        }
+      }
+    }
+    ys.sort((a, b) => a - b);
+    const spans = [];
+    for (let i = 0; i + 1 < ys.length; i += 2) {
+      if (ys[i + 1] - ys[i] > 0.0001) spans.push([ys[i], ys[i + 1]]);
+    }
+    return spans;
+  }
+
+  function computeLabelPoint(feature) {
+    const polys = projectedPolygons(feature);
+    if (!polys.length) return feature._center;
+
+    // 多岛屿时优先把地名放在面积最大的陆块上。
+    let rings = polys[0];
+    let bestArea = Math.abs(ringArea(rings[0]));
+    for (const polygon of polys) {
+      const area = Math.abs(ringArea(polygon[0]));
+      if (area > bestArea) {
+        bestArea = area;
+        rings = polygon;
+      }
+    }
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const ring of rings) {
+      for (const [x, y] of ring) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    const boxW = maxX - minX;
+    const boxH = maxY - minY;
+    if (!(boxW > 0) || !(boxH > 0)) return feature._center;
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+    const candidates = [];
+
+    for (const fy of [0.5, 0.4, 0.6, 0.3, 0.7]) {
+      const y = minY + boxH * fy;
+      for (const [left, right] of spansAtY(rings, y)) {
+        const x = (left + right) / 2;
+        if (!pointInRings(x, y, rings)) continue;
+        candidates.push({
+          x,
+          y,
+          score: (right - left) / boxW,
+          dist: Math.abs(x - centerX) / boxW + Math.abs(y - centerY) / boxH,
+        });
+      }
+    }
+    for (const fx of [0.5, 0.4, 0.6, 0.3, 0.7]) {
+      const x = minX + boxW * fx;
+      for (const [top, bottom] of spansAtX(rings, x)) {
+        const y = (top + bottom) / 2;
+        if (!pointInRings(x, y, rings)) continue;
+        candidates.push({
+          x,
+          y,
+          score: (bottom - top) / boxH,
+          dist: Math.abs(x - centerX) / boxW + Math.abs(y - centerY) / boxH,
+        });
+      }
+    }
+
+    if (!candidates.length) {
+      if (pointInRings(feature._center[0], feature._center[1], rings)) return feature._center;
+      return [centerX, centerY];
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    const bestScore = candidates[0].score;
+    const finalists = candidates
+      .filter((candidate) => candidate.score >= bestScore * 0.72)
+      .slice(0, 16)
+      .sort((a, b) => a.dist - b.dist);
+    return [finalists[0].x, finalists[0].y];
+  }
+
+  function labelPointFor(feature) {
+    if (!feature._labelPoint) feature._labelPoint = computeLabelPoint(feature);
+    return feature._labelPoint;
+  }
+
   const provinces = provinceGeo.features.map((f) => prepareFeature(f, 'province'));
   const prefectures = prefectureGeo.features.map((f) => prepareFeature(f, 'prefecture'));
   const counties = countyGeo.features.map((f) => prepareFeature(f, 'county'));
@@ -458,10 +624,12 @@
     labelLayer._countyLabels = countyLabelLayer;
 
     for (const province of provinces) {
+      const point = labelPointFor(province);
       const label = svgEl('text', {
         class: 'label province-label',
-        x: province._center[0],
-        y: province._center[1],
+        x: point[0],
+        y: point[1],
+        'data-province': province.code,
         'text-anchor': 'middle',
         'dominant-baseline': 'central',
       }, provinceLabelLayer);
@@ -470,10 +638,12 @@
     }
 
     for (const prefecture of prefectures) {
+      const point = labelPointFor(prefecture);
       const label = svgEl('text', {
         class: 'label prefecture-label',
-        x: prefecture._center[0],
-        y: prefecture._center[1],
+        x: point[0],
+        y: point[1],
+        'data-prefecture': prefecture.code,
         'text-anchor': 'middle',
         'dominant-baseline': 'central',
       }, prefectureLabelLayer);
@@ -908,8 +1078,9 @@
         const screenH = province._bbox.h * scale;
         if (screenW < 21 && screenH < 16) continue;
         if ([110000, 120000, 310000, 810000, 820000].includes(province.code) && view.w > mainBounds.w * 0.22) continue;
-        const sx = (province._center[0] - view.x) * scale;
-        const sy = (province._center[1] - view.y) * scale;
+        const [labelX, labelY] = labelPointFor(province);
+        const sx = (labelX - view.x) * scale;
+        const sy = (labelY - view.y) * scale;
         if (!labelScreenSafe(sx, sy, mapWidth, mapHeight)) continue;
         provinceCandidates.push({ province, screenW, screenH, area: screenW * screenH, sx, sy });
       }
@@ -961,8 +1132,9 @@
       prefCandidates.sort((a, b) => b.area - a.area);
       for (const candidate of prefCandidates.slice(0, 42)) {
         const { prefecture } = candidate;
-        const sx = (prefecture._center[0] - view.x) * scale;
-        const sy = (prefecture._center[1] - view.y) * scale;
+        const [labelX, labelY] = labelPointFor(prefecture);
+        const sx = (labelX - view.x) * scale;
+        const sy = (labelY - view.y) * scale;
         const labelW = Math.max(22, prefecture.name.length * 9.5 * 0.95) + 4;
         const box = {
           left: sx - labelW / 2,
@@ -1008,11 +1180,12 @@
   function centerInView(feature, view, margin = 0) {
     const padX = view.w * margin;
     const padY = view.h * margin;
+    const [x, y] = labelPointFor(feature);
     return (
-      feature._center[0] > view.x - padX &&
-      feature._center[0] < view.x + view.w + padX &&
-      feature._center[1] > view.y - padY &&
-      feature._center[1] < view.y + view.h + padY
+      x > view.x - padX &&
+      x < view.x + view.w + padX &&
+      y > view.y - padY &&
+      y < view.y + view.h + padY
     );
   }
 
@@ -1021,10 +1194,12 @@
   function ensureCountyLabel(county) {
     if (county._label) return county._label;
     const layers = dom.mapSvg._layers;
+    const point = labelPointFor(county);
     const label = svgEl('text', {
       class: 'label county-label',
-      x: county._center[0],
-      y: county._center[1],
+      x: point[0],
+      y: point[1],
+      'data-county': county.code,
       'text-anchor': 'middle',
       'dominant-baseline': 'central',
       style: 'display:none',
@@ -1065,8 +1240,9 @@
       const screenW = county._bbox.w * scale;
       const screenH = county._bbox.h * scale;
       if (screenW < 10 && screenH < 8) continue;
-      const sx = (county._center[0] - view.x) * scale;
-      const sy = (county._center[1] - view.y) * scale;
+      const [labelX, labelY] = labelPointFor(county);
+      const sx = (labelX - view.x) * scale;
+      const sy = (labelY - view.y) * scale;
       if (!labelScreenSafe(sx, sy, mapWidth, mapHeight)) continue;
       candidates.push({ county, area: screenW * screenH, screenW, sx, sy });
     }
