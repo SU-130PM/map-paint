@@ -1236,6 +1236,13 @@
     const mapWidth = dom.mapSvg.clientWidth || 1000;
     const mapHeight = dom.mapSvg.clientHeight || 700;
     for (const county of source) {
+      // 先做 bbox 剔除，避免为全国 2,875 个县都计算标签锚点。
+      if (
+        county._bbox.maxX < view.x ||
+        county._bbox.minX > view.x + view.w ||
+        county._bbox.maxY < view.y ||
+        county._bbox.minY > view.y + view.h
+      ) continue;
       if (!centerInView(county, view, 0)) continue;
       const screenW = county._bbox.w * scale;
       const screenH = county._bbox.h * scale;
