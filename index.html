@@ -324,8 +324,78 @@
 
   <input id="importFile" type="file" accept="application/json,.json" hidden>
 
-  <script src="vendor/topojson-client.min.js"></script>
-  <script src="data/china-data.js"></script>
-  <script src="app.js"></script>
+  <script>
+    (function () {
+      // GitHub Pages 在国内网络下偶尔会截断/超时较大的 data/china-data.js。
+      // 本地加载失败时，自动尝试 jsDelivr 的同一份仓库文件。
+      const vendorSources = [
+        'vendor/topojson-client.min.js',
+        'https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js'
+      ];
+      const dataSources = [
+        'data/china-data.js',
+        'https://cdn.jsdelivr.net/gh/SU-130PM/map-paint@main/data/china-data.js',
+        'https://fastly.jsdelivr.net/gh/SU-130PM/map-paint@main/data/china-data.js',
+        'https://gcore.jsdelivr.net/gh/SU-130PM/map-paint@main/data/china-data.js',
+        'https://cdn.statically.io/gh/SU-130PM/map-paint/main/data/china-data.js'
+      ];
+      const appSources = [
+        'app.js',
+        'https://cdn.jsdelivr.net/gh/SU-130PM/map-paint@main/app.js'
+      ];
+      let vendorIndex = 0;
+      let dataIndex = 0;
+      let appIndex = 0;
+
+      function showError(message) {
+        const loading = document.getElementById('mapLoading');
+        if (!loading) return;
+        loading.innerHTML = `<p>${message}</p><p style="margin-top:8px;font-size:12px;opacity:.72">请检查网络后刷新重试。</p>`;
+      }
+
+      function loadScript(src, done) {
+        const script = document.createElement('script');
+        script.src = src;
+        script.async = false;
+        script.onload = () => done(true);
+        script.onerror = () => done(false);
+        document.body.appendChild(script);
+      }
+
+      function loadApp() {
+        if (appIndex >= appSources.length) {
+          showError('地图程序加载失败');
+          return;
+        }
+        loadScript(appSources[appIndex++], (ok) => {
+          if (!ok) loadApp();
+        });
+      }
+
+      function loadData() {
+        if (dataIndex >= dataSources.length) {
+          showError('地图数据加载失败');
+          return;
+        }
+        loadScript(dataSources[dataIndex++], (ok) => {
+          if (ok && window.CHINA_MAP_DATA) loadApp();
+          else loadData();
+        });
+      }
+
+      function loadVendor() {
+        if (vendorIndex >= vendorSources.length) {
+          showError('地图组件加载失败');
+          return;
+        }
+        loadScript(vendorSources[vendorIndex++], (ok) => {
+          if (ok && window.topojson) loadData();
+          else loadVendor();
+        });
+      }
+
+      loadVendor();
+    })();
+  </script>
 </body>
 </html>
