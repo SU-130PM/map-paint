@@ -1209,6 +1209,81 @@
     return label;
   }
 
+  function countyLabelFitsAt(county, x, y, halfW, halfH) {
+    const probes = [
+      [-1, -1], [0, -1], [1, -1],
+      [-1, 0], [0, 0], [1, 0],
+      [-1, 1], [0, 1], [1, 1],
+    ];
+    return probes.every(([dx, dy]) => pointInFeature(county, x + dx * halfW, y + dy * halfH));
+  }
+
+  function countyLabelFits(county, scale, fontPx) {
+    const [x, y] = labelPointFor(county);
+    const labelW = Math.max(18, county.name.length * fontPx * 0.98) + 4;
+    const labelH = Math.max(10, fontPx * 1.43);
+    return countyLabelFitsAt(county, x, y, labelW / (2 * scale), labelH / (2 * scale));
+  }
+
+  function findCountyLabelPoint(county, scale, fontPx) {
+    const polys = projectedPolygons(county);
+    if (!polys.length) return null;
+    let rings = polys[0];
+    let bestArea = Math.abs(ringArea(rings[0]));
+    for (const polygon of polys) {
+      const area = Math.abs(ringArea(polygon[0]));
+      if (area > bestArea) {
+        bestArea = area;
+        rings = polygon;
+      }
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const ring of rings) {
+      for (const [x, y] of ring) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    const boxW = maxX - minX;
+    const boxH = maxY - minY;
+    if (!(boxW > 0) || !(boxH > 0)) return null;
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+    const labelW = Math.max(18, county.name.length * fontPx * 0.98) + 4;
+    const labelH = Math.max(10, fontPx * 1.43);
+    const halfW = labelW / (2 * scale);
+    const halfH = labelH / (2 * scale);
+    const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
+    let best = null;
+
+    const consider = (x, y) => {
+      if (!countyLabelFitsAt(county, x, y, halfW, halfH)) return;
+      const dist = Math.abs(x - centerX) / boxW + Math.abs(y - centerY) / boxH;
+      if (!best || dist < best.dist) best = { x, y, dist };
+    };
+
+    for (let i = 1; i <= 19; i += 1) {
+      const y = minY + boxH * (i / 20);
+      for (const [left, right] of spansAtY(rings, y)) {
+        if (right - left < halfW * 2) continue;
+        consider(clamp(centerX, left + halfW, right - halfW), y);
+      }
+    }
+    for (let i = 1; i <= 19; i += 1) {
+      const x = minX + boxW * (i / 20);
+      for (const [top, bottom] of spansAtX(rings, x)) {
+        if (bottom - top < halfH * 2) continue;
+        consider(x, clamp(centerY, top + halfH, bottom - halfH));
+      }
+    }
+    return best ? [best.x, best.y] : null;
+  }
+
   function updateCountyLabels(view, scale) {
     if (!state.labels) {
       for (const label of activeCountyLabels) applyLabel(label, false, 9.8, scale, 'county-label');
@@ -1262,25 +1337,43 @@
     const nextActive = new Set();
 
     for (const candidate of candidates.slice(0, limit)) {
-      const { county, screenW, sx, sy } = candidate;
-      const labelW = Math.max(18, county.name.length * 9.8 * 0.98) + 4;
-      const labelH = 14;
+      const { county } = candidate;
+      const label = ensureCountyLabel(county);
+      let labelPx = 9.8;
+      let fits = false;
+      for (const px of [9.8, 8.8, 7.8, 6.8, 6.0, 5.2]) {
+        if (!countyLabelFits(county, scale, px)) {
+          const better = findCountyLabelPoint(county, scale, px);
+          if (better) county._labelPoint = better;
+        }
+        if (countyLabelFits(county, scale, px)) {
+          labelPx = px;
+          fits = true;
+          break;
+        }
+        labelPx = px;
+      }
+      const [labelX, labelY] = labelPointFor(county);
+      label.setAttribute('x', labelX);
+      label.setAttribute('y', labelY);
+      const sx = (labelX - view.x) * scale;
+      const sy = (labelY - view.y) * scale;
+      const labelW = Math.max(18, county.name.length * labelPx * 0.98) + 4;
+      const labelH = Math.max(10, labelPx * 1.43);
       const box = {
         left: sx - labelW / 2,
         right: sx + labelW / 2,
         top: sy - labelH / 2,
         bottom: sy + labelH / 2,
       };
-      const compact = screenW < labelW * 0.82;
       const overlaps = occupied.some((other) => !(
         box.right < other.left ||
         box.left > other.right ||
         box.bottom < other.top ||
         box.top > other.bottom
       ));
-      const visible = !overlaps && !compact;
-      const label = ensureCountyLabel(county);
-      applyLabel(label, visible, 9.8, scale, 'county-label');
+      const visible = !overlaps && fits;
+      applyLabel(label, visible, labelPx, scale, 'county-label');
       if (visible) {
         occupied.push(box);
         nextActive.add(label);
@@ -2491,13 +2584,83 @@
     clone.appendChild(group);
   }
 
+  function appendExportHeader(clone, view, svgNS, width) {
+    const title = dom.crumb?.textContent?.trim();
+    const subtitle = dom.crumbSub?.textContent?.trim();
+    if (!title) return;
+    const exportScale = width / view.w;
+    const titlePx = Math.max(24, Math.min(46, width * 0.023));
+    const subtitlePx = titlePx * 0.48;
+    const padMap = Math.max(20, width * 0.022) / exportScale;
+    const titleFont = titlePx / exportScale;
+    const subtitleFont = subtitlePx / exportScale;
+    const x = view.x + padMap;
+    const titleTop = view.y + padMap;
+    const titleBaseline = titleTop + titleFont * 0.82;
+    const subtitleBaseline = titleTop + titleFont * 1.28 + subtitleFont * 0.95;
+
+    const group = document.createElementNS(svgNS, 'g');
+    group.setAttribute('data-export-header', 'true');
+
+    const addText = (content, y, font, family, weight, color, haloPx, spacing) => {
+      const halo = document.createElementNS(svgNS, 'text');
+      halo.setAttribute('x', x);
+      halo.setAttribute('y', y);
+      halo.setAttribute('text-anchor', 'start');
+      halo.setAttribute('font-family', family);
+      halo.setAttribute('font-size', font);
+      halo.setAttribute('font-weight', weight);
+      halo.setAttribute('letter-spacing', spacing);
+      halo.setAttribute('style', `fill:none;stroke:#f7f2e8;stroke-width:${haloPx / exportScale};stroke-linejoin:round`);
+      halo.textContent = content;
+      group.appendChild(halo);
+
+      const text = document.createElementNS(svgNS, 'text');
+      text.setAttribute('x', x);
+      text.setAttribute('y', y);
+      text.setAttribute('text-anchor', 'start');
+      text.setAttribute('font-family', family);
+      text.setAttribute('font-size', font);
+      text.setAttribute('font-weight', weight);
+      text.setAttribute('letter-spacing', spacing);
+      text.setAttribute('style', `fill:${color};stroke:none`);
+      text.textContent = content;
+      group.appendChild(text);
+    };
+
+    addText(
+      title,
+      titleBaseline,
+      titleFont,
+      '"Songti SC", STSong, "Noto Serif SC", SimSun, serif',
+      '700',
+      '#243129',
+      titlePx * 0.16,
+      titleFont * 0.04,
+    );
+    if (subtitle) {
+      addText(
+        subtitle,
+        subtitleBaseline,
+        subtitleFont,
+        '"Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif',
+        '500',
+        '#6f7a70',
+        subtitlePx * 0.18,
+        subtitleFont * 0.045,
+      );
+    }
+    clone.appendChild(group);
+  }
+
   function exportMapSvg() {
     cancelAnimation();
     if (canvasActive) commitInteraction();
     updateLabels();
     const view = state.view;
     if (!view) return;
-    const includeLabels = Boolean(dom.exportLabelsToggle?.checked);
+    // 地级详情视图的导出始终带县名；其他视图遵循「包含地名」开关。
+    const includeLabels = Boolean(state.detail) || Boolean(dom.exportLabelsToggle?.checked);
 
     const clone = dom.mapSvg.cloneNode(true);
     const screenScale = viewMetrics()?.scale || 1;
@@ -2615,7 +2778,6 @@
     };
 
     sync(dom.mapSvg, clone);
-    appendExportSeaInset(clone, view, SVG_NS);
 
     // 导出固定尺寸的使用说明：宽度最多 1600px，保持当前 viewBox 比例。
     const width = view.w >= view.h ? 1600 : Math.round((1600 * view.w) / view.h);
@@ -2623,6 +2785,7 @@
     clone.setAttribute('width', width);
     clone.setAttribute('height', height);
     clone.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    appendExportHeader(clone, view, SVG_NS, width);
 
     const title = document.createElementNS(SVG_NS, 'title');
     const scope = state.detail
