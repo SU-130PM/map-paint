@@ -2659,8 +2659,8 @@
     updateLabels();
     const view = state.view;
     if (!view) return;
-    // 地级详情视图的导出始终带县名；其他视图遵循「包含地名」开关。
-    const includeLabels = Boolean(state.detail) || Boolean(dom.exportLabelsToggle?.checked);
+    // 所有视野统一由「导出时包含地名」开关控制。
+    const includeLabels = Boolean(dom.exportLabelsToggle?.checked);
 
     const clone = dom.mapSvg.cloneNode(true);
     const screenScale = viewMetrics()?.scale || 1;
