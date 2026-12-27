@@ -2585,6 +2585,8 @@
   }
 
   function appendExportHeader(clone, view, svgNS, width) {
+    // 只有进入具体地级市详情后才导出左上角标题。
+    if (!state.detail) return;
     const title = dom.crumb?.textContent?.trim();
     const subtitle = dom.crumbSub?.textContent?.trim();
     if (!title) return;
